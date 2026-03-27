@@ -1,0 +1,102 @@
+---
+# inventory.ini
+# Run with: ansible-playbook -i inventory.ini playbook.yml
+
+- name: Configure Pixelwar server
+  hosts: all
+  become: true
+
+  vars:
+    app_namespace: pixelwar
+    kube_config_path: "~/.kube/config"
+
+  tasks:
+    # ── Docker ──────────────────────────────────────────────
+    - name: Install required packages
+      apt:
+        name:
+          - apt-transport-https
+          - ca-certificates
+          - curl
+          - gnupg
+          - lsb-release
+        state: present
+        update_cache: true
+
+    - name: Add Docker GPG key
+      apt_key:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        state: present
+
+    - name: Add Docker repository
+      apt_repository:
+        repo: "deb [arch=amd64] https://download.docker.com/linux/ubuntu {{ ansible_distribution_release }} stable"
+        state: present
+
+    - name: Install Docker CE
+      apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+        state: present
+        update_cache: true
+
+    - name: Start and enable Docker
+      systemd:
+        name: docker
+        enabled: true
+        state: started
+
+    # ── kubectl ──────────────────────────────────────────────
+    - name: Download kubectl binary
+      get_url:
+        url: "https://dl.k8s.io/release/v1.29.0/bin/linux/amd64/kubectl"
+        dest: /usr/local/bin/kubectl
+        mode: "0755"
+
+    # ── Deploy Pixelwar ──────────────────────────────────────
+    - name: Create .kube directory
+      file:
+        path: "{{ ansible_env.HOME }}/.kube"
+        state: directory
+        mode: "0700"
+
+    - name: Copy kubeconfig
+      copy:
+        src: "{{ kube_config_path }}"
+        dest: "{{ ansible_env.HOME }}/.kube/config"
+        mode: "0600"
+
+    - name: Apply Kubernetes namespace and network policies via Terraform
+      shell: |
+        cd {{ playbook_dir }}/../terraform
+        terraform init -input=false
+        terraform apply -auto-approve
+      args:
+        executable: /bin/bash
+
+    - name: Apply all Kubernetes manifests
+      shell: |
+        kubectl apply -f {{ playbook_dir }}/../k8s/grafana-secret.yaml
+        kubectl apply -f {{ playbook_dir }}/../k8s/redis.yaml
+        kubectl apply -f {{ playbook_dir }}/../k8s/backend.yaml
+        kubectl apply -f {{ playbook_dir }}/../k8s/frontend.yaml
+        kubectl apply -f {{ playbook_dir }}/../k8s/monitoring.yaml
+      args:
+        executable: /bin/bash
+
+    - name: Wait for all pods to be ready
+      shell: kubectl wait --for=condition=ready pod --all -n {{ app_namespace }} --timeout=120s
+      args:
+        executable: /bin/bash
+
+    - name: Print pod status
+      shell: kubectl get pods -n {{ app_namespace }}
+      register: pod_status
+      args:
+        executable: /bin/bash
+
+    - name: Show pods
+      debug:
+        msg: "{{ pod_status.stdout_lines }}"
